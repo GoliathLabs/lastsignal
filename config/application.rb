@@ -44,7 +44,19 @@ module LastsignalApp
 
     config.solid_queue.connects_to = { database: { writing: :queue } }
 
+    # Mail jobs carry raw tokens in their arguments. Delete each job row as
+    # soon as it has run instead of keeping it until the cleanup task.
+    config.solid_queue.preserve_finished_jobs = false
+
     # Default queue name
     config.active_job.queue_name_prefix = "lastsignal"
+
+    # Recipients and trusted contacts read their pages and emails in the
+    # language the owner chose for them (Recipient#locale,
+    # TrustedContact#locale); everything else is in English. A text missing
+    # in another language is shown in English.
+    config.i18n.available_locales = [ :en, :it, :de, :es ]
+    config.i18n.default_locale = :en
+    config.i18n.fallbacks = [ :en ]
   end
 end

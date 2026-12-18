@@ -46,6 +46,7 @@ Rails.application.routes.draw do
   resources :recipients, only: [ :index, :new, :create, :show, :edit, :update, :destroy ] do
     member do
       post :resend_invite
+      post :request_key_update
     end
   end
 
@@ -69,6 +70,16 @@ Rails.application.routes.draw do
   scope :invites do
     get  ":token", to: "invites#show", as: :accept_invite
     post ":token", to: "invites#accept"
+  end
+
+  # ============================================================================
+  # Recipient Key Update (public, token-based)
+  # ============================================================================
+  scope :key_update do
+    get  ":token", to: "key_updates#show", as: :key_update
+    post ":token", to: "key_updates#update"
+    # The envelopes, once the page proves the passphrase
+    post ":token/unlock", to: "key_updates#unlock", as: :unlock_key_update
   end
 
   # ============================================================================

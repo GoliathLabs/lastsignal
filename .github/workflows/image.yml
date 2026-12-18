@@ -1,4 +1,4 @@
-name: image
+name: Image
 
 # Builds the upstream Dockerfile (one change: apt-get upgrade in the base
 # stage) and pushes it to GHCR. Upstream publishes no image; this fork exists
