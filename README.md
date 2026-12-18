@@ -6,6 +6,13 @@ LastSignal is a self-hosted, email-first dead man's switch. You write encrypted 
 
 Website: [lastsignal.app](https://lastsignal.app)
 
+
+
+
+https://github.com/user-attachments/assets/558661d7-698f-4db4-b8df-7a38da7cdd66
+
+
+
 > [!IMPORTANT]
 > **LastSignal is open source and self-hosted.**
 > The authors do **not** offer any hosted service, SaaS, paid subscription, or commercial instance of LastSignal.
@@ -25,14 +32,19 @@ for the default email-first model.
 ## 🔒 Security Model
 
 - **End-to-end encrypted** - Server never sees plaintext messages
-- **Zero-knowledge architecture** - Even the operator can't read your data
-- **Modern cryptography** - Argon2id (256MB) + XChaCha20-Poly1305 + X25519
+- **Zero-knowledge storage** - Passphrases, private keys and plaintext never reach the server, so what it stores cannot be read without a recipient's passphrase
+- **Modern cryptography** - Argon2id (256MB) + XChaCha20-Poly1305 + X-Wing (X25519 + ML-KEM-768)
+- **Hybrid post-quantum key wrapping** - Message keys stay protected as long as either X25519 or ML-KEM-768 holds
 - **Auditable** - Audit the code yourself
 
 **⚠️ Critical: Strong Passphrases Required**
 
 LastSignal uses a **server-generated KDF salt** stored alongside recipient public keys. This is a deliberate architectural trade-off that enables deterministic key regeneration from passphrases, but it introduces a specific threat:
 **if an attacker gains access to the database** (via server compromise, data breach, malicious operator, or law enforcement request), they obtain the salt and can attempt **offline brute-force attacks** against recipient passphrases without any rate limiting.
+
+Recipients who accepted an invite before the hybrid format keep an X25519-only key until they update it with their passphrase: the dashboard shows who they are and lets you ask them.
+
+The encryption runs in the browser with code the server sends, so all of the above holds for a server that runs the published code and has not been tampered with. What the format protects, and what it does not, is in [Encryption format](docs/encryption.md).
 
 **[Full Security Documentation →](https://lastsignal.app/security)**
 
@@ -73,7 +85,10 @@ Once messages are delivered the account becomes **read-only on purpose**: messag
 longer be edited, so nobody who gains access to your inbox afterwards can pull delivered messages from under your
 recipients (some of whom may still be waiting on a decrypt delay). The only way out is from the dashboard, with your
 **recovery code**: you can either *reset* the account (revokes every delivery link and starts a fresh check-in cycle,
-keeping your data) or *delete* it. The magic-link login alone is not enough.
+keeping your data) or *delete* it. The magic-link login alone is not enough, and once messages are delivered the
+recovery code can no longer be replaced: save it when it is first shown. If it is lost, only whoever runs the server
+can issue a new one, from the console:
+`bin/rails runner 'puts User.find_by!(email: "you@example.com").generate_recovery_code!'`.
 
 ## 🚀 Self-host in 5 minutes
 
@@ -112,6 +127,8 @@ Health check: `http://YOUR_SERVER/up` should return `200`.
 
 - **[Kamal](docs/deploy-kamal.md)**: build and deploy over SSH with Kamal's own TLS proxy, using `config/deploy.yml`.
 - **[docker-compose in depth](docs/deploy-docker-compose.md)**: reverse proxy, updating, building from source, email deliverability, storage backups.
+- **[Encryption format](docs/encryption.md)**: what is stored, the hybrid key format, how recipients with an older key update it, known limits.
+- **[Translations](docs/translations.md)**: the languages recipients and trusted contacts can read, and how to add one.
 - **[Development](docs/development.md)**: local stack with letter_opener, Docker quick trial with Mailhog, the E2EE demo flow and the test suite.
 
 ## ⚙️ Defaults

@@ -21,6 +21,7 @@ class User < ApplicationRecord
   # Validations
   validates :email, presence: true,
                     uniqueness: { case_sensitive: false },
+                    length: { maximum: AppConfig.email_max_length, if: :will_save_change_to_email? },
                     format: { with: URI::MailTo::EMAIL_REGEXP }
 
   validates :checkin_interval_hours,
@@ -51,8 +52,12 @@ class User < ApplicationRecord
   validate :checkin_attempts_range
   validate :checkin_attempt_interval_days_range
 
+  # update_only: attributes sent without the contact's id edit the contact
+  # instead of replacing the record, so they go through what TrustedContact
+  # does when its address changes.
   accepts_nested_attributes_for :trusted_contact,
                                 allow_destroy: true,
+                                update_only: true,
                                 reject_if: :trusted_contact_blank?
 
   # Scopes for check-in processing
@@ -168,11 +173,14 @@ class User < ApplicationRecord
       .exists?
   end
 
-  # Check-in confirmation resets the cycle
+  # Check-in confirmation resets the cycle.
+  # Like pausing and resuming below, it decides on the stored state, read
+  # under a lock: a request that loaded the user a moment before delivery
+  # must not write the account back out of the delivered state.
   def confirm_checkin!
-    return if delivered?
-
-    reset_checkin_cycle!
+    with_lock do
+      reset_checkin_cycle! unless delivered?
+    end
   end
 
   # Way out of the delivered state. Requires the recovery code (held offline)
@@ -219,28 +227,22 @@ class User < ApplicationRecord
   # Emergency stop using recovery code (no email required)
   # Sets state to paused since user likely lost email access
   def emergency_stop!
-    return if paused? || delivered?
-
-    update!(
-      state: :paused,
-      next_checkin_at: nil,
-      checkin_token_digest: nil,
-      checkin_attempts_sent: 0,
-      last_checkin_attempt_at: nil
-    )
+    pause!
   end
 
   # Pause check-ins (manual or via emergency stop)
   def pause!
-    return if paused? || delivered?
+    with_lock do
+      next if paused? || delivered?
 
-    update!(
-      state: :paused,
-      next_checkin_at: nil,
-      checkin_token_digest: nil,
-      checkin_attempts_sent: 0,
-      last_checkin_attempt_at: nil
-    )
+      update!(
+        state: :paused,
+        next_checkin_at: nil,
+        checkin_token_digest: nil,
+        checkin_attempts_sent: 0,
+        last_checkin_attempt_at: nil
+      )
+    end
   end
 
   # Resume check-ins (requires login, proving email access)
@@ -251,15 +253,23 @@ class User < ApplicationRecord
   end
 
   def resume_checkins_for_messages!
-    return if paused? || delivered?
-
-    confirm_checkin!
+    with_lock do
+      reset_checkin_cycle! unless paused? || delivered?
+    end
   end
 
   def next_attempt_due_at
     return nil unless last_checkin_attempt_at
 
     last_checkin_attempt_at + effective_checkin_attempt_interval_hours.hours
+  end
+
+  # Recipients who are owed a delivery link and have none: they hold a key,
+  # at least one message is sealed to it, and no link of theirs is active.
+  def recipients_awaiting_delivery
+    recipients.with_keys
+      .where(id: MessageRecipient.select(:recipient_id))
+      .where.not(id: DeliveryToken.active.select(:recipient_id))
   end
 
   def delivery_due_at
@@ -271,6 +281,12 @@ class User < ApplicationRecord
 
   def trusted_contact_pause_active?
     trusted_contact&.pause_active? || false
+  end
+
+  # The trusted contact's pause is running, or has ended and the contact has
+  # not been pinged again yet (TrustedContact#holds_delivery?).
+  def trusted_contact_holds_delivery?
+    trusted_contact&.holds_delivery? || false
   end
 
   def external_checkin_enabled?
@@ -337,13 +353,31 @@ class User < ApplicationRecord
   end
 
   # Use recovery code for emergency stop (verifies, stops, regenerates)
-  # Returns new recovery code on success, nil on failure
+  # Returns new recovery code on success, nil on failure.
+  # Not on a delivered account: nothing is left to stop there, and its code
+  # must stay the one the owner holds, because signing in no longer shows a
+  # new one and a reset or a deletion asks for it.
+  #
+  # One step under one lock, on the stored account: the code is checked, the
+  # state is read, check-ins are paused and the code is replaced. On a copy
+  # loaded earlier, a delivery decided in the meantime would be "stopped"
+  # after the fact (the pause skipped, the code replaced, success reported),
+  # and a code already used would be taken again.
   def use_recovery_code!(code)
-    return nil unless verify_recovery_code(code)
+    with_lock do
+      next nil unless verify_recovery_code(code)
+      next nil if delivered?
 
-    emergency_stop!
-    generate_recovery_code!
+      @state_before_emergency_stop = state
+      emergency_stop!
+      generate_recovery_code!
+    end
   end
+
+  # The state the last emergency stop found the account in, for the audit
+  # log. `state_before_last_save` does not tell: the last save is the one of
+  # the new recovery code.
+  attr_reader :state_before_emergency_stop
 
   # Check if user has seen their recovery code
   def recovery_code_viewed?
@@ -355,26 +389,74 @@ class User < ApplicationRecord
     update!(recovery_code_viewed_at: Time.current) unless recovery_code_viewed?
   end
 
-  def apply_checkin_setting_changes!
-    if (saved_change_to_checkin_interval_hours? || saved_change_to_checkin_attempts? ||
-        saved_change_to_checkin_attempt_interval_hours?) && active?
-      reschedule_next_checkin!
+  # What a saved account form means for the cycle in progress. Returns true
+  # when the cycle was started again.
+  #
+  # Active: the next check-in is rescheduled with the new settings.
+  #
+  # Grace or cooldown: the reminders already sent and the delivery date
+  # already announced were worked out with the old settings, and a trusted
+  # contact that is removed may have been holding the delivery. Carrying on
+  # from there with the new settings could deliver earlier than announced. The
+  # owner is here, changing how check-ins work, so the cycle starts again as
+  # it does after a check-in. A session can already pause check-ins
+  # altogether, so this hands it nothing new.
+  #
+  # Decided on the stored state, read under a lock, like the other ways out
+  # of grace and cooldown. The caller holds that lock from before the save
+  # (AccountsController#update): between the save and this, the periodic job
+  # could otherwise deliver on the new settings.
+  def apply_checkin_setting_changes!(trusted_contact_removed: false)
+    timing_changed = checkin_timing_changed?
+    return false unless timing_changed || trusted_contact_removed
+
+    with_lock do
+      if active?
+        reschedule_next_checkin! if timing_changed
+        false
+      elsif grace? || cooldown?
+        reset_checkin_cycle!
+      else
+        false
+      end
     end
   end
 
+  # Decides on the stored state too: counting the reminders again on an
+  # account that has meanwhile moved to grace would leave it there for good.
   def reschedule_next_checkin!
-    return unless active?
+    with_lock do
+      next unless active?
 
-    base_time = last_checkin_confirmed_at || Time.current
+      base_time = last_checkin_confirmed_at || Time.current
 
-    update_columns(
-      next_checkin_at: base_time + effective_checkin_interval_hours.hours,
-      checkin_attempts_sent: 0,
-      last_checkin_attempt_at: nil
-    )
+      update_columns(
+        next_checkin_at: base_time + effective_checkin_interval_hours.hours,
+        checkin_attempts_sent: 0,
+        last_checkin_attempt_at: nil
+      )
+    end
   end
 
   private
+
+  # Whether the last save changed a check-in setting as it takes effect: a
+  # blank setting stands for the default, so a default typed out or cleared
+  # changes nothing. The account's audit entry and security notice compare
+  # the same way, in the whole days the form writes, so a restart comes with
+  # both.
+  def checkin_timing_changed?
+    defaults = {
+      "checkin_interval_hours" => AppConfig.checkin_default_interval_hours,
+      "checkin_attempts" => AppConfig.checkin_default_attempts,
+      "checkin_attempt_interval_hours" => AppConfig.checkin_default_attempt_interval_hours
+    }
+
+    defaults.any? do |setting, default|
+      before, after = saved_changes[setting]
+      saved_changes.key?(setting) && (before || default) != (after || default)
+    end
+  end
 
   def reset_checkin_cycle!
     update!(
@@ -388,14 +470,18 @@ class User < ApplicationRecord
       checkin_attempts_sent: 0,
       last_checkin_attempt_at: nil
     )
+    TrustedContact.end_cycle_for(self)
+    true
   end
 
   def normalize_email
     self.email = email&.downcase&.strip
   end
 
+  # The language select always sends a value, so it does not count: a form
+  # with no contact filled in adds none.
   def trusted_contact_blank?(attrs)
-    attrs.values.all?(&:blank?)
+    attrs.except(:locale).values.all?(&:blank?)
   end
 
   def set_default_intervals
