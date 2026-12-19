@@ -4,6 +4,23 @@ require "rails_helper"
 
 RSpec.describe User, type: :model do
   describe "validations" do
+    it "keeps checking in with an address saved before the limit" do
+      user = create(:user)
+      user.update_columns(email: "#{'a' * 64}@#{([ 'b' * 63 ] * 3).join('.')}.com")
+
+      expect { user.reload.confirm_checkin! }.not_to raise_error
+    end
+
+    it "takes an email address of 254 characters at most" do
+      local = "a" * 64
+      domain = ("b" * 63 + ".") * 2
+      at_limit = "#{local}@#{domain}#{'c' * (254 - 64 - 1 - domain.length - 4)}.com"
+      expect(at_limit.length).to eq(254)
+
+      expect(build(:user, email: at_limit)).to be_valid
+      expect(build(:user, email: "x#{at_limit}")).not_to be_valid
+    end
+
     subject { build(:user) }
 
     it { should validate_presence_of(:email) }
@@ -295,6 +312,43 @@ RSpec.describe User, type: :model do
       end
     end
 
+    # A request loads the user, delivery is decided meanwhile, and the request
+    # then writes. It must not write the account out of the delivered state.
+    describe "state changes on a copy loaded before delivery" do
+      let(:user) { create(:user, :in_cooldown) }
+      let(:stale) { User.find(user.id) }
+
+      before do
+        stale
+        user.mark_delivered!
+      end
+
+      it "does not count a check-in" do
+        stale.confirm_checkin!
+
+        expect(user.reload).to be_delivered
+        expect(user.delivered_at).to be_present
+      end
+
+      it "does not pause" do
+        stale.pause!
+
+        expect(user.reload).to be_delivered
+      end
+
+      it "does not stop in an emergency" do
+        stale.emergency_stop!
+
+        expect(user.reload).to be_delivered
+      end
+
+      it "does not accept an external check-in" do
+        stale.accept_external_checkin!
+
+        expect(user.reload).to be_delivered
+      end
+    end
+
     describe "#generate_external_checkin_token!" do
       it "returns a token and stores only its digest" do
         user = create(:user)
@@ -473,6 +527,36 @@ RSpec.describe User, type: :model do
         user.use_recovery_code!(old_code)
         expect(user.verify_recovery_code(old_code)).to be false
       end
+
+      # The controller loads the account, then asks for the stop. The
+      # periodic job may decide the delivery in between.
+      it "stops nothing and keeps the code when the delivery was decided after the account was loaded" do
+        user = create(:user, :in_cooldown)
+        code = user.generate_recovery_code!
+        described_class.find(user.id).mark_delivered!
+
+        expect(user.use_recovery_code!(code)).to be_nil
+        expect(user.reload).to be_delivered
+        expect(user.verify_recovery_code(code)).to be true
+      end
+
+      it "takes a code once, also through a copy loaded before it was used" do
+        user = create(:user, :in_cooldown)
+        code = user.generate_recovery_code!
+        loaded_earlier = described_class.find(user.id)
+        new_code = user.use_recovery_code!(code)
+
+        expect(loaded_earlier.use_recovery_code!(code)).to be_nil
+        expect(user.reload.verify_recovery_code(new_code)).to be true
+      end
+
+      it "leaves the code of a delivered account as it is" do
+        user = create(:user, :delivered)
+        code = user.generate_recovery_code!
+
+        expect(user.use_recovery_code!(code)).to be_nil
+        expect(user.reload.verify_recovery_code(code)).to be true
+      end
     end
 
     describe "#recovery_code_viewed?" do
@@ -572,6 +656,70 @@ RSpec.describe User, type: :model do
         expect(user.state).to eq("active")
         user.unpause!
         expect(user.reload.state).to eq("active")
+      end
+    end
+  end
+
+  # A check-in by the owner is stronger evidence than anything the trusted
+  # contact can say: the link the contact holds and the pause they granted
+  # end with the cycle they were issued in.
+  describe "the trusted contact's part in a cycle" do
+    let(:user) { create(:user, :in_cooldown) }
+    let(:contact) { create(:trusted_contact, user: user, paused_until: 200.days.from_now) }
+    let!(:link) { contact.generate_token! }
+
+    def expect_contact_cycle_ended
+      expect(contact.reload).to have_attributes(token_digest: nil, token_expires_at: nil, paused_until: nil)
+      expect(TrustedContact.find_by_token(link)).to be_nil
+    end
+
+    it "ends when the owner checks in" do
+      user.confirm_checkin!
+
+      expect_contact_cycle_ended
+    end
+
+    it "leaves what a check-in returns as it was, with or without a contact" do
+      expect(user.confirm_checkin!).to be(true)
+      expect(create(:user, :in_cooldown).confirm_checkin!).to be(true)
+    end
+
+    it "ends when the owner resumes paused check-ins" do
+      user.pause!
+      expect(contact.reload.token_digest).to be_present
+
+      user.unpause!
+
+      expect_contact_cycle_ended
+    end
+
+    it "ends when a delivered account is reset" do
+      code = user.generate_recovery_code!
+      user.mark_delivered!
+
+      expect(user.reset_after_delivery!(recovery_code: code)).to be(true)
+
+      expect_contact_cycle_ended
+    end
+
+    it "is untouched by a check-in that is refused because the account is delivered" do
+      user.mark_delivered!
+
+      user.confirm_checkin!
+
+      expect(contact.reload.token_digest).to be_present
+      expect(contact.paused_until).to be_present
+    end
+
+    it "does not carry a pause into the next cycle" do
+      create(:message, :with_recipient, user: user)
+      user.confirm_checkin!
+
+      travel_to(60.days.from_now) do
+        user.update_columns(state: "cooldown", cooldown_warning_sent_at: 8.days.ago, last_checkin_attempt_at: 8.days.ago,
+                            checkin_attempts_sent: 3, next_checkin_at: 30.days.ago)
+
+        expect { ProcessCheckinsJob.new.perform }.to have_enqueued_job(DeliverMessagesJob)
       end
     end
   end

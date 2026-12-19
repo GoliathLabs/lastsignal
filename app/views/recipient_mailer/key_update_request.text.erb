@@ -1,0 +1,30 @@
+<%= t(".title", app_name: @app_name) %>
+<%= "=" * 50 %>
+
+<%= t(".asked_you", sender: @sender.email, app_name: @app_name) %>
+
+<%= t(".why_title").upcase %>
+<%= t(".why_body", sender: @sender.email, app_name: @app_name) %>
+
+<%= t(".todo_title").upcase %>
+<%= t(".todo_body") %>
+
+<%= t(".link_intro") %>
+<%= @key_update_url %>
+
+<%= t(".expires", count: @expires_in_days) %>
+
+---
+
+<%= t(".security_title").upcase %>
+<%= t(".security_body", app_name: @app_name, site: @site_address, sender: @sender.email) %>
+
+<%= t(".forgotten", sender: @sender.email) %>
+
+---
+
+<%= t("recipient_mailer.footer.automated", app_name: @app_name) %>
+<% if AppConfig.privacy_policy_url %>
+
+<%= t("recipient_mailer.footer.privacy_policy") %>: <%= AppConfig.privacy_policy_url %>
+<% end %>

@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 class InvitesController < ApplicationController
+  include PersonLocale
+
   layout "public"
   after_action :prevent_invite_caching
 
@@ -15,10 +17,12 @@ class InvitesController < ApplicationController
         metadata: { reason: "not_found" },
         request: request
       )
-      flash[:alert] = "Invalid invite link."
+      flash[:alert] = t("invites.notices.invalid_link")
       redirect_to login_path
       return
     end
+
+    speak_to(@recipient)
 
     unless @recipient.invite_valid?
       AuditLog.log(
@@ -29,9 +33,9 @@ class InvitesController < ApplicationController
         request: request
       )
       if @recipient.accepted?
-        flash[:notice] = "You've already accepted this invite."
+        flash[:notice] = t("invites.notices.already_accepted")
       else
-        flash[:alert] = "This invite has expired. Please ask the sender to resend it."
+        flash[:alert] = t("invites.notices.expired")
       end
       redirect_to login_path
       return
@@ -53,9 +57,11 @@ class InvitesController < ApplicationController
         metadata: { reason: "not_found" },
         request: request
       )
-      render json: { error: "Invalid invite link." }, status: :not_found
+      render json: { error: t("invites.notices.invalid_link") }, status: :not_found
       return
     end
+
+    speak_to(@recipient)
 
     unless @recipient.invite_valid?
       AuditLog.log(
@@ -65,7 +71,7 @@ class InvitesController < ApplicationController
         metadata: { reason: "expired" },
         request: request
       )
-      render json: { error: "This invite has expired or was already used." }, status: :gone
+      render json: { error: t("invites.notices.expired_or_used") }, status: :gone
       return
     end
 
@@ -76,14 +82,25 @@ class InvitesController < ApplicationController
     passphrase_hint = params[:passphrase_hint]
 
     if public_key_b64u.blank? || kdf_salt_b64u.blank? || kdf_params.blank?
-      render json: { error: "Missing required parameters." }, status: :unprocessable_entity
+      render json: { error: t("invites.notices.missing_parameters") }, status: :unprocessable_entity
       return
     end
 
     kdf_params = normalize_kdf_params(kdf_params)
 
     if kdf_params.nil?
-      render json: { error: "Invalid key derivation parameters." }, status: :unprocessable_entity
+      render json: { error: t("invites.notices.invalid_kdf_params") }, status: :unprocessable_entity
+      return
+    end
+
+    # An invite page served before key versions existed sends none and
+    # derives a version 1 key. Only the current version is registered (also
+    # enforced by RecipientKey); the invite stays valid, so reloading the page
+    # and trying again works.
+    key_version = params.key?(:key_version) ? Integer(params[:key_version].to_s, exception: false) : 1
+
+    unless key_version == RecipientKey::CURRENT_KEY_VERSION
+      render json: { error: t("invites.notices.unsupported_key_version") }, status: :unprocessable_entity
       return
     end
 
@@ -102,6 +119,7 @@ class InvitesController < ApplicationController
           public_key_b64u: public_key_b64u,
           kdf_salt_b64u: kdf_salt_b64u,
           kdf_params: kdf_params,
+          key_version: key_version,
           passphrase_hint: passphrase_hint
         )
       end
@@ -114,7 +132,7 @@ class InvitesController < ApplicationController
           metadata: { reason: "stale" },
           request: request
         )
-        render json: { error: "This invite has expired or was already used." }, status: :gone
+        render json: { error: t("invites.notices.expired_or_used") }, status: :gone
         return
       end
 
@@ -128,7 +146,7 @@ class InvitesController < ApplicationController
       # Notify the sender that their recipient has accepted
       RecipientMailer.accepted_notice(@recipient).deliver_later
 
-      render json: { success: true, message: "Your encryption key has been registered." }
+      render json: { success: true, message: t("invites.notices.registered") }
     rescue ActiveRecord::RecordInvalid => e
       render json: { error: e.message }, status: :unprocessable_entity
     end
